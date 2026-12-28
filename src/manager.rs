@@ -438,7 +438,12 @@ impl TabManager {
             .or(inherited_saved_norm);
 
         self.internal_switching = true;
-        if let Some(r) = target_rect {
+        if target_max {
+            // Group is maximized: fit the new window pixel-flush below the tab bar on its monitor
+            let dpi = get_window_dpi(hwnd);
+            let bar_height = ((30 * dpi) / 96).max(24) as i32;
+            fit_window_below_bar(hwnd, bar_height);
+        } else if let Some(r) = target_rect {
             apply_outer_rect(hwnd, r);
         } else if let Some(prev) = prev_active {
             if prev != hwnd && is_window_alive(prev) && is_window_visible(prev) {
@@ -451,20 +456,28 @@ impl TabManager {
             }
         }
 
+        let effective_rect = if target_max {
+            get_outer_rect(hwnd)
+                .filter(|r| r.left > -10000 && r.top > -10000)
+                .or(target_rect)
+        } else {
+            target_rect
+        };
+
         if let Some(pos) = self.group_pos(gid) {
             let g = &mut self.groups[pos];
             g.is_pseudo_maximized = target_max;
             if g.saved_normal_rect.is_none() {
                 g.saved_normal_rect = target_saved_norm;
             }
-            if let Some(r) = target_rect {
+            if let Some(r) = effective_rect {
                 g.last_window_rect = Some(r);
-                // Guard for 550ms against Office's async phase-2 startup self-resize!
+                // Guard for 1200ms against Office's async phase-2 startup self-resize / cascade!
                 g.pending_geometry = Some(PendingGeometry {
                     hwnd,
                     rect: r,
                     is_pseudo_maximized: target_max,
-                    expires_at: Instant::now() + Duration::from_millis(550),
+                    expires_at: Instant::now() + Duration::from_millis(1200),
                 });
             }
             if let Some(ref ri) = rename_info {
@@ -1236,17 +1249,25 @@ impl TabManager {
         let bar_height = ((30 * dpi) / 96).max(24) as i32;
         let work_area = get_monitor_work_area(active);
 
-        if is_window_maximized(active) {
-            if !self.groups[pos].is_pseudo_maximized {
+        if is_window_maximized(active) || (self.groups[pos].is_pseudo_maximized && !self.groups[pos].is_moving_sizing) {
+            if is_window_maximized(active) && !self.groups[pos].is_pseudo_maximized {
                 if let Some(prev_r) = self.groups[pos].last_window_rect {
                     self.groups[pos].saved_normal_rect = Some(prev_r);
                 }
             }
             self.groups[pos].is_pseudo_maximized = true;
-            let prev_guard = self.internal_switching;
-            self.internal_switching = true;
-            fit_window_below_bar(active, bar_height);
-            self.internal_switching = prev_guard;
+            let needs_refit = is_window_maximized(active)
+                || get_visible_rect(active).is_none_or(|vr| {
+                    (vr.left - work_area.left).abs() > 2
+                        || (vr.top - (work_area.top + bar_height)).abs() > 2
+                        || (vr.right - work_area.right).abs() > 2
+                });
+            if needs_refit {
+                let prev_guard = self.internal_switching;
+                self.internal_switching = true;
+                fit_window_below_bar(active, bar_height);
+                self.internal_switching = prev_guard;
+            }
         } else if !self.groups[pos].is_moving_sizing {
             if let Some(vr) = get_visible_rect(active) {
                 if vr.top < work_area.top + bar_height {

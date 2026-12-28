@@ -264,15 +264,19 @@ pub fn fit_window_below_bar(hwnd: HWND, bar_height: i32) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
 
-        // Compute invisible DWM frame border insets (typically 7px left/right/bottom on Win10/11)
+        // Compute invisible DWM frame border insets (typically 7px left/right/bottom on Win10/11).
+        // Clamp to realistic DWM shadow bounds (0..=16px scaled) so a 1-frame stale DWM rect after
+        // SW_RESTORE can NEVER produce a huge bogus left/top offset!
+        let dpi = get_window_dpi(hwnd);
+        let max_pad = ((16 * dpi) / 96).max(16) as i32;
         let mut win_rect = RECT::default();
         let (pad_l, pad_t, pad_r, pad_b) = if GetWindowRect(hwnd, &mut win_rect).is_ok() {
             if let Some(vis) = get_visible_rect(hwnd) {
                 (
-                    (vis.left - win_rect.left).max(0),
-                    (vis.top - win_rect.top).max(0),
-                    (win_rect.right - vis.right).max(0),
-                    (win_rect.bottom - vis.bottom).max(0),
+                    (vis.left - win_rect.left).clamp(0, max_pad),
+                    (vis.top - win_rect.top).clamp(0, max_pad),
+                    (win_rect.right - vis.right).clamp(0, max_pad),
+                    (win_rect.bottom - vis.bottom).clamp(0, max_pad),
                 )
             } else {
                 (0, 0, 0, 0)
