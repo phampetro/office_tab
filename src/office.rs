@@ -1,9 +1,12 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateFontW, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HFONT,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -187,9 +190,43 @@ pub fn get_visible_rect(hwnd: HWND) -> Option<RECT> {
     None
 }
 
-pub fn get_monitor_work_area(hwnd: HWND) -> RECT {
+pub fn scale_px(px: i32, dpi: u32) -> i32 {
+    ((px as i64 * dpi.max(96) as i64) / 96).max(1) as i32
+}
+
+pub fn bar_height_for_dpi(dpi: u32) -> i32 {
+    scale_px(30, dpi).max(24)
+}
+
+pub fn create_ui_font(dpi: u32, bold: bool) -> HFONT {
+    let font_h = -scale_px(13, dpi);
+    let weight = if bold { FW_SEMIBOLD.0 } else { FW_NORMAL.0 } as i32;
     unsafe {
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        CreateFontW(
+            font_h,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Segoe UI"),
+        )
+    }
+}
+
+pub fn is_rect_onscreen(r: RECT) -> bool {
+    r.left > -10000 && r.top > -10000
+}
+
+fn monitor_work_area(hmon: HMONITOR) -> RECT {
+    unsafe {
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -205,6 +242,14 @@ pub fn get_monitor_work_area(hwnd: HWND) -> RECT {
             }
         }
     }
+}
+
+pub fn get_monitor_work_area(hwnd: HWND) -> RECT {
+    monitor_work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+pub fn get_monitor_work_area_for_point(pt: POINT) -> RECT {
+    monitor_work_area(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) })
 }
 
 pub fn get_window_dpi(hwnd: HWND) -> u32 {
@@ -235,12 +280,7 @@ pub fn is_window_maximized(hwnd: HWND) -> bool {
 pub const OFF_SCREEN_POS: i32 = -32000;
 
 pub fn is_window_offscreen(hwnd: HWND) -> bool {
-    let mut r = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
-        r.left <= -10000 || r.top <= -10000
-    } else {
-        false
-    }
+    get_outer_rect(hwnd).is_some_and(|r| !is_rect_onscreen(r))
 }
 
 pub fn get_outer_rect(hwnd: HWND) -> Option<RECT> {
@@ -252,33 +292,15 @@ pub fn get_outer_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-pub fn get_monitor_work_area_for_point(pt: windows::Win32::Foundation::POINT) -> RECT {
-    unsafe {
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            mi.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            }
-        }
-    }
+pub fn get_onscreen_outer_rect(hwnd: HWND) -> Option<RECT> {
+    get_outer_rect(hwnd).filter(|&r| is_rect_onscreen(r))
 }
 
 /// Fits a window cleanly below the tab bar on its current monitor.
-pub fn fit_window_below_bar(hwnd: HWND, _bar_height: i32) {
-    if !is_window_alive(hwnd) {
-        return;
+pub fn fit_window_below_bar(hwnd: HWND) {
+    if is_window_alive(hwnd) {
+        fit_window_below_bar_on_work_area(hwnd, get_monitor_work_area(hwnd));
     }
-    let work = get_monitor_work_area(hwnd);
-    fit_window_below_bar_on_work_area(hwnd, work);
 }
 
 /// Moves `hwnd` onto the monitor defined by `work` and fits it pixel-flush below the tab bar,
@@ -293,8 +315,7 @@ pub fn fit_window_below_bar_on_work_area(hwnd: HWND, work: RECT) {
         }
 
         // Step 1: Move onto the target monitor first so Windows applies that monitor's DPI
-        let init_dpi = get_window_dpi(hwnd);
-        let init_bh = ((30 * init_dpi) / 96).max(24) as i32;
+        let init_bh = bar_height_for_dpi(get_window_dpi(hwnd));
         let _ = SetWindowPos(
             hwnd,
             HWND::default(),
@@ -307,8 +328,8 @@ pub fn fit_window_below_bar_on_work_area(hwnd: HWND, work: RECT) {
 
         // Step 2: Re-query actual DPI & DWM border insets on the destination monitor
         let dpi = get_window_dpi(hwnd);
-        let bar_height = ((30 * dpi) / 96).max(24) as i32;
-        let max_pad = ((16 * dpi) / 96).max(16) as i32;
+        let bar_height = bar_height_for_dpi(dpi);
+        let max_pad = scale_px(16, dpi).max(16);
         let mut win_rect = RECT::default();
         let (pad_l, pad_t, pad_r, pad_b) = if GetWindowRect(hwnd, &mut win_rect).is_ok() {
             if let Some(vis) = get_visible_rect(hwnd) {
@@ -326,18 +347,13 @@ pub fn fit_window_below_bar_on_work_area(hwnd: HWND, work: RECT) {
         };
 
         let target_vis_top = work.top + bar_height;
-        let x = work.left - pad_l;
-        let y = target_vis_top - pad_t;
-        let w = (work.right - work.left) + pad_l + pad_r;
-        let h = (work.bottom - target_vis_top).max(200) + pad_t + pad_b;
-
         let _ = SetWindowPos(
             hwnd,
             HWND::default(),
-            x,
-            y,
-            w,
-            h,
+            work.left - pad_l,
+            target_vis_top - pad_t,
+            (work.right - work.left) + pad_l + pad_r,
+            (work.bottom - target_vis_top).max(200) + pad_t + pad_b,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }

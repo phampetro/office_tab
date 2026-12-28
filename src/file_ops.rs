@@ -8,10 +8,9 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, GetTextMetricsW, Rectangle, SelectObject, SetBkColor,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS,
-    FW_SEMIBOLD, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TEXTMETRICW,
+    BeginPaint, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint,
+    FillRect, GetTextMetricsW, Rectangle, SelectObject, SetBkColor, SetTextColor, HBRUSH, HDC,
+    HFONT, PAINTSTRUCT, PS_SOLID, TEXTMETRICW,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, CreateBindCtx, GetRunningObjectTable,
@@ -29,7 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::i18n;
-use crate::office::{close_office_window, is_window_alive, show_and_activate, OfficeApp};
+use crate::office::{
+    close_office_window, create_ui_font, is_window_alive, scale_px, show_and_activate, OfficeApp,
+};
 
 const INLINE_HOST_CLASS: PCWSTR = w!("OfficeTabRsInlineRenameHost");
 const EM_SETSEL: u32 = 0x00B1;
@@ -220,6 +221,23 @@ pub fn find_office_file_path(app: OfficeApp, tab_title: &str) -> Option<PathBuf>
     None
 }
 
+fn open_file_in_shell(path: &Path) {
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
 /// Opens Windows Explorer with `path` selected and highlighted (handles spaces, commas & Unicode).
 pub fn open_containing_folder(path: &Path) {
     let _ = Command::new("explorer.exe")
@@ -288,21 +306,7 @@ pub fn rename_open_office_file(
                 for _ in 0..100 {
                     match std::fs::rename(&old_path, &new_path) {
                         Ok(()) => {
-                            let wide: Vec<u16> = new_path
-                                .to_string_lossy()
-                                .encode_utf16()
-                                .chain(std::iter::once(0))
-                                .collect();
-                            unsafe {
-                                let _ = ShellExecuteW(
-                                    HWND::default(),
-                                    w!("open"),
-                                    PCWSTR(wide.as_ptr()),
-                                    None,
-                                    None,
-                                    SW_SHOWNORMAL,
-                                );
-                            }
+                            open_file_in_shell(&new_path);
                             return;
                         }
                         Err(e) => {
@@ -311,23 +315,8 @@ pub fn rename_open_office_file(
                         }
                     }
                 }
-                // Rename failed (e.g. file locked by another app / OneDrive) -> notify & reopen old file
                 show_warning(owner, &i18n::fmt_file_locked(&last_err));
-                let wide: Vec<u16> = old_path
-                    .to_string_lossy()
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                unsafe {
-                    let _ = ShellExecuteW(
-                        HWND::default(),
-                        w!("open"),
-                        PCWSTR(wide.as_ptr()),
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    );
-                }
+                open_file_in_shell(&old_path);
                 return;
             }
             thread::sleep(Duration::from_millis(40));
@@ -426,26 +415,7 @@ pub fn prompt_inline_rename(
             return None;
         };
 
-        let scale = |px: i32| ((px as i64 * dpi.max(96) as i64) / 96).max(1) as i32;
-        let font_h = -scale(13);
-        let font: HFONT = CreateFontW(
-            font_h,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-            w!("Segoe UI"),
-        );
-
-        // Measure exact pixel height (`tmHeight`) of Segoe UI at this DPI for true vertical centering
+        let font: HFONT = create_ui_font(dpi, true);
         let tm_height = {
             let dc = CreateCompatibleDC(HDC::default());
             let old = SelectObject(dc, font);
@@ -456,7 +426,7 @@ pub fn prompt_inline_rename(
             if ok && tm.tmHeight > 0 {
                 tm.tmHeight
             } else {
-                (-font_h) + scale(4)
+                scale_px(17, dpi)
             }
         };
 
@@ -465,9 +435,9 @@ pub fn prompt_inline_rename(
             .chain(std::iter::once(0))
             .collect();
 
-        let pad_x = scale(8);
-        let edit_h = tm_height.min(h - scale(4)).max(14);
-        let pad_y = ((h - edit_h) / 2).max(scale(2));
+        let pad_x = scale_px(8, dpi);
+        let edit_h = tm_height.min(h - scale_px(4, dpi)).max(14);
+        let pad_y = ((h - edit_h) / 2).max(scale_px(2, dpi));
         let Ok(edit_hwnd) = CreateWindowExW(
             Default::default(),
             w!("EDIT"),

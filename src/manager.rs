@@ -1,9 +1,6 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetForegroundWindow, GetWindow,
@@ -11,9 +8,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::office::{
-    self, apply_outer_rect, fit_window_below_bar, fit_window_below_bar_on_work_area,
-    get_clean_title, get_monitor_work_area, get_monitor_work_area_for_point, get_outer_rect,
-    get_visible_rect, get_window_dpi, is_valid_office_window, is_window_alive,
+    self, apply_outer_rect, bar_height_for_dpi, fit_window_below_bar,
+    fit_window_below_bar_on_work_area, get_clean_title, get_monitor_work_area,
+    get_monitor_work_area_for_point, get_onscreen_outer_rect, get_outer_rect, get_visible_rect,
+    get_window_dpi, is_rect_onscreen, is_valid_office_window, is_window_alive,
     is_window_maximized, is_window_minimized, is_window_offscreen, is_window_visible,
     park_window_offscreen, restore_window_to_rect, show_and_activate, sync_bar_z_order,
     sync_window_placement, OfficeApp,
@@ -74,6 +72,21 @@ impl TabGroup {
 
     pub fn find_tab(&self, hwnd: HWND) -> Option<usize> {
         self.tabs.iter().position(|t| t.hwnd == hwnd)
+    }
+
+    /// Removes tab at `idx`, adjusts `active_index` cleanly, and returns `(removed_item, was_active)`.
+    pub fn remove_tab(&mut self, idx: usize) -> (TabItem, bool) {
+        let was_active = self.active_index == idx;
+        let item = self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.active_index = 0;
+            self.is_moving_sizing = false;
+        } else if idx < self.active_index {
+            self.active_index -= 1;
+        } else if self.active_index >= self.tabs.len() {
+            self.active_index = self.tabs.len() - 1;
+        }
+        (item, was_active)
     }
 }
 
@@ -144,6 +157,15 @@ impl TabManager {
             OfficeApp::Excel => 1,
             OfficeApp::PowerPoint => 2,
         }
+    }
+
+    /// Temporarily sets `internal_switching = true` (safely restores prior value even when nested).
+    fn with_internal_guard<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.internal_switching;
+        self.internal_switching = true;
+        let res = f(self);
+        self.internal_switching = prev;
+        res
     }
 
     fn alloc_group(&mut self, app: OfficeApp) -> usize {
@@ -345,8 +367,7 @@ impl TabManager {
                     if should_vis {
                         // Self-heal if Office drifted up over the tab bar or tab bar drifted off position
                         let drifted = get_visible_rect(active).is_some_and(|vr| {
-                            let dpi = get_window_dpi(active);
-                            let bh = ((30 * dpi) / 96).max(24) as i32;
+                            let bh = bar_height_for_dpi(get_window_dpi(active));
                             let work = get_monitor_work_area(active);
                             vr.top < work.top + bh
                                 || (vr.left - last_bar.left).abs() > 2
@@ -380,8 +401,7 @@ impl TabManager {
         let saved_normal_rect = self.groups[pos].saved_normal_rect;
         let rect = self.groups[pos]
             .active_hwnd()
-            .and_then(get_outer_rect)
-            .filter(|r| r.left > -10000 && r.top > -10000)
+            .and_then(get_onscreen_outer_rect)
             .or(self.groups[pos].last_window_rect);
         self.pending_rename = Some(PendingRename {
             app,
@@ -551,22 +571,11 @@ impl TabManager {
             return;
         };
 
-        let was_active = self.groups[pos].active_index == idx;
         let fallback_rect = self.groups[pos].last_window_rect;
-        let g = &mut self.groups[pos];
-        g.tabs.remove(idx);
-
-        if g.tabs.is_empty() {
-            g.active_index = 0;
-            g.is_moving_sizing = false;
+        let (_, was_active) = self.groups[pos].remove_tab(idx);
+        if self.groups[pos].tabs.is_empty() {
             self.remove_empty_groups();
             return;
-        }
-
-        if idx < g.active_index {
-            g.active_index -= 1;
-        } else if g.active_index >= g.tabs.len() {
-            g.active_index = g.tabs.len() - 1;
         }
 
         let is_renaming_this_group = self
@@ -574,15 +583,15 @@ impl TabManager {
             .as_ref()
             .is_some_and(|pr| pr.group_id == gid && Instant::now() <= pr.expires_at);
 
-        let next_hwnd = g.active_hwnd();
+        let next_hwnd = self.groups[pos].active_hwnd();
         if was_active && !is_renaming_this_group {
             if let Some(next_h) = next_hwnd {
-                self.internal_switching = true;
-                if let Some(r) = fallback_rect {
-                    apply_outer_rect(next_h, r);
-                }
-                show_and_activate(next_h);
-                self.internal_switching = false;
+                self.with_internal_guard(|_| {
+                    if let Some(r) = fallback_rect {
+                        apply_outer_rect(next_h, r);
+                    }
+                    show_and_activate(next_h);
+                });
             }
         }
         if !is_renaming_this_group {
@@ -715,7 +724,7 @@ impl TabManager {
         }
 
         let dpi = get_window_dpi(hwnd);
-        let bar_height = ((30 * dpi) / 96).max(24) as i32;
+        let bar_height = bar_height_for_dpi(dpi);
         let work_area = get_monitor_work_area(hwnd);
         let new_x = vis_rect.left;
         let new_y = vis_rect.top - bar_height;
@@ -957,36 +966,12 @@ impl TabManager {
         }
 
         let app = self.groups[pos].app;
-        let was_active = self.groups[pos].active_index == tab_idx;
         let old_rect = self.groups[pos].last_window_rect;
         let saved_norm = self.groups[pos].saved_normal_rect;
-
-        let item = self.groups[pos].tabs.remove(tab_idx);
-        if tab_idx < self.groups[pos].active_index {
-            self.groups[pos].active_index -= 1;
-        } else if self.groups[pos].active_index >= self.groups[pos].tabs.len() {
-            self.groups[pos].active_index = self.groups[pos].tabs.len() - 1;
-        }
+        let (item, was_active) = self.groups[pos].remove_tab(tab_idx);
         let remaining_active = self.groups[pos].active_hwnd();
 
-        // Compute a comfortable size for the newly detached window
-        let monitor_work = unsafe {
-            let hmon = MonitorFromPoint(cursor_screen, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                mi.rcWork
-            } else {
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: 1920,
-                    bottom: 1080,
-                }
-            }
-        };
+        let monitor_work = get_monitor_work_area_for_point(cursor_screen);
 
         let (w, h) = if let Some(nr) = saved_norm {
             ((nr.right - nr.left).max(600), (nr.bottom - nr.top).max(400))
@@ -1074,12 +1059,10 @@ impl TabManager {
         }
 
         let is_max = self.groups[pos].is_pseudo_maximized || is_window_maximized(active);
-        let dpi = get_window_dpi(active);
-        let bar_height = ((30 * dpi) / 96).max(24) as i32;
+        let bar_height = bar_height_for_dpi(get_window_dpi(active));
 
         self.internal_switching = true;
         if is_max {
-            // Restore to saved normal rect (or a sensible default centered size)
             let restore_rect = self.groups[pos].saved_normal_rect.unwrap_or_else(|| {
                 let work = get_monitor_work_area(active);
                 let w = ((work.right - work.left) * 75) / 100;
@@ -1096,14 +1079,11 @@ impl TabManager {
             self.groups[pos].is_pseudo_maximized = false;
             apply_outer_rect(active, restore_rect);
         } else {
-            // Save current normal rect before pseudo-maximizing
-            if let Some(cur) = get_outer_rect(active) {
-                if cur.left > -10000 && cur.top > -10000 {
-                    self.groups[pos].saved_normal_rect = Some(cur);
-                }
+            if let Some(cur) = get_onscreen_outer_rect(active) {
+                self.groups[pos].saved_normal_rect = Some(cur);
             }
             self.groups[pos].is_pseudo_maximized = true;
-            fit_window_below_bar(active, bar_height);
+            fit_window_below_bar(active);
         }
         self.internal_switching = false;
 
@@ -1295,10 +1275,12 @@ impl TabManager {
         }
 
         let dpi = get_window_dpi(active);
-        let bar_height = ((30 * dpi) / 96).max(24) as i32;
+        let bar_height = bar_height_for_dpi(dpi);
         let work_area = get_monitor_work_area(active);
 
-        if is_window_maximized(active) || (self.groups[pos].is_pseudo_maximized && !self.groups[pos].is_moving_sizing) {
+        if is_window_maximized(active)
+            || (self.groups[pos].is_pseudo_maximized && !self.groups[pos].is_moving_sizing)
+        {
             if is_window_maximized(active) && !self.groups[pos].is_pseudo_maximized {
                 if let Some(prev_r) = self.groups[pos].last_window_rect {
                     self.groups[pos].saved_normal_rect = Some(prev_r);
@@ -1312,10 +1294,7 @@ impl TabManager {
                         || (vr.right - work_area.right).abs() > 2
                 });
             if needs_refit {
-                let prev_guard = self.internal_switching;
-                self.internal_switching = true;
-                fit_window_below_bar(active, bar_height);
-                self.internal_switching = prev_guard;
+                self.with_internal_guard(|_| fit_window_below_bar(active));
             }
         } else if !self.groups[pos].is_moving_sizing {
             if let Some(vr) = get_visible_rect(active) {
@@ -1328,10 +1307,7 @@ impl TabManager {
                             right: outer.right,
                             bottom: (outer.bottom + shift).min(work_area.bottom + 12),
                         };
-                        let prev_guard = self.internal_switching;
-                        self.internal_switching = true;
-                        apply_outer_rect(active, new_rect);
-                        self.internal_switching = prev_guard;
+                        self.with_internal_guard(|_| apply_outer_rect(active, new_rect));
                     }
                 }
             }
@@ -1342,7 +1318,7 @@ impl TabManager {
 
         let g = &mut self.groups[pos];
         if let Some(outer) = get_outer_rect(active) {
-            if outer.left > -10000 && outer.top > -10000 {
+            if is_rect_onscreen(outer) {
                 g.last_window_rect = Some(outer);
             }
         }

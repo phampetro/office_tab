@@ -5,13 +5,11 @@ use std::sync::Once;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetStockObject, GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Rectangle, RoundRect,
-    ScreenToClient, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL,
-    FW_SEMIBOLD, HDC, HFONT, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
+    GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Rectangle, RoundRect, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
+    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -33,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::file_ops;
 use crate::i18n;
 use crate::manager::{self, TabItem};
-use crate::office::OfficeApp;
+use crate::office::{create_ui_font, scale_px, OfficeApp};
 
 const TAB_BAR_CLASS: PCWSTR = w!("OfficeTabRsBarClass");
 const GHOST_CLASS: PCWSTR = w!("OfficeTabRsGhostClass");
@@ -136,7 +134,7 @@ impl TabBarRenderState {
     }
 
     fn scale(&self, px: i32) -> i32 {
-        ((px as i64 * self.dpi as i64) / 96).max(1) as i32
+        scale_px(px, self.dpi)
     }
 
     fn compute_layout(&mut self, width: i32, height: i32) {
@@ -510,47 +508,8 @@ fn get_cached_fonts(dpi: u32) -> (HFONT, HFONT) {
     let key = dpi.max(96);
     FONT_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
-        if let Some(&pair) = map.get(&key) {
-            return pair;
-        }
-        let font_h = -(((13i64 * key as i64) / 96).max(1) as i32);
-        let pair = unsafe {
-            let regular = CreateFontW(
-                font_h,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                CLEARTYPE_QUALITY.0 as u32,
-                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                w!("Segoe UI"),
-            );
-            let bold = CreateFontW(
-                font_h,
-                0,
-                0,
-                0,
-                FW_SEMIBOLD.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                CLEARTYPE_QUALITY.0 as u32,
-                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                w!("Segoe UI"),
-            );
-            (regular, bold)
-        };
-        map.insert(key, pair);
-        pair
+        *map.entry(key)
+            .or_insert_with(|| (create_ui_font(key, false), create_ui_font(key, true)))
     })
 }
 
@@ -818,35 +777,35 @@ impl TabBarWindow {
 fn register_tab_bar_class() {
     REGISTER_ONCE.call_once(|| unsafe {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
-            lpfnWndProc: Some(tab_bar_wnd_proc),
-            hInstance: hinstance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: TAB_BAR_CLASS,
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-
-        let gwc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(ghost_wnd_proc),
-            hInstance: hinstance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: GHOST_CLASS,
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&gwc);
-
-        let twc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(tooltip_wnd_proc),
-            hInstance: hinstance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: TOOLTIP_CLASS,
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&twc);
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let classes: &[(
+            PCWSTR,
+            windows::Win32::UI::WindowsAndMessaging::WNDPROC,
+            windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES,
+        )] = &[
+            (
+                TAB_BAR_CLASS,
+                Some(tab_bar_wnd_proc),
+                CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            ),
+            (GHOST_CLASS, Some(ghost_wnd_proc), CS_HREDRAW | CS_VREDRAW),
+            (
+                TOOLTIP_CLASS,
+                Some(tooltip_wnd_proc),
+                CS_HREDRAW | CS_VREDRAW,
+            ),
+        ];
+        for &(name, proc_fn, style) in classes {
+            let wc = WNDCLASSW {
+                style,
+                lpfnWndProc: proc_fn,
+                hInstance: hinstance.into(),
+                hCursor: cursor,
+                lpszClassName: name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        }
     });
 }
 
@@ -1645,6 +1604,12 @@ unsafe fn handle_window_close_button(bar_hwnd: HWND, group_id: usize) {
     }
 }
 
+unsafe fn fill_solid(hdc: HDC, r: RECT, color: u32) {
+    let b = CreateSolidBrush(COLORREF(color));
+    FillRect(hdc, &r, b);
+    let _ = DeleteObject(b);
+}
+
 unsafe fn draw_icon_pill(hdc: HDC, r: RECT, bg: u32, radius: i32) {
     let b = CreateSolidBrush(COLORREF(bg));
     let p = CreatePen(PS_SOLID, 1, COLORREF(bg));
@@ -1738,9 +1703,7 @@ unsafe fn paint_tab_bar(hwnd: HWND, group_id: usize) {
 
         let pal = palette_for(st.app, dark);
 
-        let bg_brush = CreateSolidBrush(COLORREF(pal.bar_bg));
-        FillRect(mem_dc, &rc, bg_brush);
-        let _ = DeleteObject(bg_brush);
+        fill_solid(mem_dc, rc, pal.bar_bg);
 
         if st.drop_highlight_border {
             let hp = CreatePen(PS_SOLID, st.scale(2).max(2), COLORREF(pal.accent));
@@ -1823,15 +1786,16 @@ unsafe fn paint_tab_bar(hwnd: HWND, group_id: usize) {
             let _ = DeleteObject(pen);
 
             if is_active {
-                let accent_rc = RECT {
-                    left: tab.rect.left + st.scale(4),
-                    top: tab.rect.top,
-                    right: tab.rect.right - st.scale(4),
-                    bottom: tab.rect.top + accent_h,
-                };
-                let accent_brush = CreateSolidBrush(COLORREF(pal.accent));
-                FillRect(mem_dc, &accent_rc, accent_brush);
-                let _ = DeleteObject(accent_brush);
+                fill_solid(
+                    mem_dc,
+                    RECT {
+                        left: tab.rect.left + st.scale(4),
+                        top: tab.rect.top,
+                        right: tab.rect.right - st.scale(4),
+                        bottom: tab.rect.top + accent_h,
+                    },
+                    pal.accent,
+                );
             }
 
             // Compute right boundary of text (before Folder icon if active, else before Close X)
@@ -1991,9 +1955,7 @@ unsafe fn paint_tab_bar(hwnd: HWND, group_id: usize) {
         let glyph_half = st.scale(5);
 
         if st.hover == HitTarget::BarMenuBtn {
-            let b = CreateSolidBrush(COLORREF(pal.cap_hover_bg));
-            FillRect(mem_dc, &st.bar_menu_rect, b);
-            let _ = DeleteObject(b);
+            fill_solid(mem_dc, st.bar_menu_rect, pal.cap_hover_bg);
         }
         {
             let cx = (st.bar_menu_rect.left + st.bar_menu_rect.right) / 2;
@@ -2009,9 +1971,7 @@ unsafe fn paint_tab_bar(hwnd: HWND, group_id: usize) {
         }
 
         if st.hover == HitTarget::WinMinimize {
-            let b = CreateSolidBrush(COLORREF(pal.cap_hover_bg));
-            FillRect(mem_dc, &st.min_rect, b);
-            let _ = DeleteObject(b);
+            fill_solid(mem_dc, st.min_rect, pal.cap_hover_bg);
         }
         {
             let cx = (st.min_rect.left + st.min_rect.right) / 2;
@@ -2025,9 +1985,7 @@ unsafe fn paint_tab_bar(hwnd: HWND, group_id: usize) {
         }
 
         if st.hover == HitTarget::WinMaximize {
-            let b = CreateSolidBrush(COLORREF(pal.cap_hover_bg));
-            FillRect(mem_dc, &st.max_rect, b);
-            let _ = DeleteObject(b);
+            fill_solid(mem_dc, st.max_rect, pal.cap_hover_bg);
         }
         {
             let cx = (st.max_rect.left + st.max_rect.right) / 2;
@@ -2081,9 +2039,7 @@ unsafe fn paint_tab_bar(hwnd: HWND, group_id: usize) {
 
         let win_close_hover = st.hover == HitTarget::WinClose;
         if win_close_hover {
-            let b = CreateSolidBrush(COLORREF(pal.close_hover_bg));
-            FillRect(mem_dc, &st.win_close_rect, b);
-            let _ = DeleteObject(b);
+            fill_solid(mem_dc, st.win_close_rect, pal.close_hover_bg);
         }
         {
             let cx = (st.win_close_rect.left + st.win_close_rect.right) / 2;
