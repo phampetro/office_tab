@@ -1,11 +1,12 @@
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_MINIMIZE,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetForegroundWindow, GetWindowRect,
+    ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
 };
 
 use crate::office::{
@@ -23,6 +24,13 @@ pub struct TabItem {
     pub title: String,
 }
 
+pub struct PendingGeometry {
+    pub hwnd: HWND,
+    pub rect: RECT,
+    pub is_pseudo_maximized: bool,
+    pub expires_at: Instant,
+}
+
 pub struct TabGroup {
     pub id: usize,
     pub app: OfficeApp,
@@ -35,6 +43,9 @@ pub struct TabGroup {
     pub last_bar_rect: RECT,
     pub last_window_rect: Option<RECT>,
     pub last_dpi: u32,
+    /// Enforces expected geometry for ~500ms after a new/renamed Office window opens,
+    /// preventing Office's async phase-2 startup resize from shrinking or jumping the window!
+    pub pending_geometry: Option<PendingGeometry>,
 }
 
 impl TabGroup {
@@ -51,6 +62,7 @@ impl TabGroup {
             last_bar_rect: RECT::default(),
             last_window_rect: None,
             last_dpi: 96,
+            pending_geometry: None,
         }
     }
 
@@ -63,9 +75,20 @@ impl TabGroup {
     }
 }
 
+pub struct PendingRename {
+    pub app: OfficeApp,
+    pub group_id: usize,
+    pub tab_index: usize,
+    pub target_rect: Option<RECT>,
+    pub is_pseudo_maximized: bool,
+    pub saved_normal_rect: Option<RECT>,
+    pub expires_at: Instant,
+}
+
 pub struct TabManager {
     pub groups: Vec<TabGroup>,
     next_group_id: usize,
+    pub pending_rename: Option<PendingRename>,
     /// Guard to avoid reacting to our own ShowWindow/SetWindowPos transitions
     pub internal_switching: bool,
 }
@@ -79,6 +102,7 @@ pub fn init_manager() {
         let mut mgr = TabManager {
             groups: Vec::new(),
             next_group_id: 1,
+            pending_rename: None,
             internal_switching: false,
         };
         mgr.initial_scan();
@@ -204,20 +228,6 @@ impl TabManager {
         self.internal_switching = false;
     }
 
-    pub fn tab_counts(&self) -> (usize, usize, usize) {
-        let mut w = 0;
-        let mut e = 0;
-        let mut p = 0;
-        for g in &self.groups {
-            match g.app {
-                OfficeApp::Word => w += g.tabs.len(),
-                OfficeApp::Excel => e += g.tabs.len(),
-                OfficeApp::PowerPoint => p += g.tabs.len(),
-            }
-        }
-        (w, e, p)
-    }
-
     pub fn group_info_for_close(&self, group_id: usize) -> Option<(usize, String)> {
         let pos = self.group_pos(group_id)?;
         let g = &self.groups[pos];
@@ -227,6 +237,13 @@ impl TabManager {
             .map(|t| t.title.clone())
             .unwrap_or_default();
         Some((g.tabs.len(), title))
+    }
+
+    pub fn tab_info(&self, group_id: usize, tab_idx: usize) -> Option<(OfficeApp, HWND, String)> {
+        let pos = self.group_pos(group_id)?;
+        let g = &self.groups[pos];
+        let tab = g.tabs.get(tab_idx)?;
+        Some((g.app, tab.hwnd, tab.title.clone()))
     }
 
     pub fn periodic_sync(&mut self) {
@@ -284,15 +301,49 @@ impl TabManager {
             }
         }
 
-        // 3. Keep bar geometry/titles fresh if not actively dragging
+        // 3. Only sync tab bar if window visibility/geometry actually drifted (0% idle CPU!)
         let ids: Vec<usize> = self.groups.iter().map(|g| g.id).collect();
         for gid in ids {
             if let Some(pos) = self.group_pos(gid) {
-                if !self.groups[pos].is_moving_sizing {
-                    self.update_tab_bar(gid, false, false);
+                let g = &self.groups[pos];
+                if g.is_moving_sizing {
+                    continue;
+                }
+                if let Some(active) = g.active_hwnd() {
+                    let bar_vis = is_window_visible(g.tab_bar.hwnd());
+                    let should_vis = is_window_alive(active)
+                        && is_window_visible(active)
+                        && !is_window_minimized(active)
+                        && !is_window_offscreen(active);
+                    if bar_vis != should_vis {
+                        self.update_tab_bar(gid, false, true);
+                    }
                 }
             }
         }
+    }
+
+    pub fn begin_rename(&mut self, group_id: usize, tab_idx: usize) {
+        let Some(pos) = self.group_pos(group_id) else {
+            return;
+        };
+        let app = self.groups[pos].app;
+        let is_pseudo_maximized = self.groups[pos].is_pseudo_maximized;
+        let saved_normal_rect = self.groups[pos].saved_normal_rect;
+        let rect = self.groups[pos]
+            .active_hwnd()
+            .and_then(get_outer_rect)
+            .filter(|r| r.left > -10000 && r.top > -10000)
+            .or(self.groups[pos].last_window_rect);
+        self.pending_rename = Some(PendingRename {
+            app,
+            group_id,
+            tab_index: tab_idx,
+            target_rect: rect,
+            is_pseudo_maximized,
+            saved_normal_rect,
+            expires_at: Instant::now() + Duration::from_secs(20),
+        });
     }
 
     pub fn on_window_discovered(&mut self, hwnd: HWND, app: OfficeApp) {
@@ -300,27 +351,95 @@ impl TabManager {
             return;
         }
         let title = get_clean_title(hwnd, app);
-        let gid = match self.find_default_group_for_app(app) {
-            Some(id) => id,
-            None => self.alloc_group(app),
+
+        // Check if this newly opened window is the result of a smooth in-place Rename!
+        let matched_rename = self
+            .pending_rename
+            .as_ref()
+            .is_some_and(|pr| pr.app == app && Instant::now() <= pr.expires_at);
+        let rename_info = if matched_rename {
+            self.pending_rename.take()
+        } else {
+            None
         };
 
-        let prev_active = self
-            .group_pos(gid)
-            .and_then(|p| self.groups[p].active_hwnd());
+        let gid = if let Some(ref ri) = rename_info {
+            if self.group_pos(ri.group_id).is_some() {
+                ri.group_id
+            } else {
+                self.alloc_group(app)
+            }
+        } else {
+            match self.find_default_group_for_app(app) {
+                Some(id) => id,
+                None => self.alloc_group(app),
+            }
+        };
+
+        let (prev_active, inherited_rect, inherited_max, inherited_saved_norm) =
+            if let Some(p) = self.group_pos(gid) {
+                let g = &self.groups[p];
+                let prev = g.active_hwnd();
+                let rect = prev
+                    .and_then(get_outer_rect)
+                    .filter(|r| r.left > -10000 && r.top > -10000)
+                    .or(g.last_window_rect);
+                (prev, rect, g.is_pseudo_maximized, g.saved_normal_rect)
+            } else {
+                (None, None, false, None)
+            };
+
+        let target_rect = rename_info
+            .as_ref()
+            .and_then(|ri| ri.target_rect)
+            .or(inherited_rect);
+        let target_max = rename_info
+            .as_ref()
+            .map(|ri| ri.is_pseudo_maximized)
+            .unwrap_or(inherited_max);
+        let target_saved_norm = rename_info
+            .as_ref()
+            .and_then(|ri| ri.saved_normal_rect)
+            .or(inherited_saved_norm);
 
         self.internal_switching = true;
-        if let Some(prev) = prev_active {
+        if let Some(r) = target_rect {
+            apply_outer_rect(hwnd, r);
+        } else if let Some(prev) = prev_active {
             if prev != hwnd && is_window_alive(prev) && is_window_visible(prev) {
                 sync_window_placement(prev, hwnd);
+            }
+        }
+        if let Some(prev) = prev_active {
+            if prev != hwnd && is_window_alive(prev) && is_window_visible(prev) {
                 park_window_offscreen(prev);
             }
         }
 
         if let Some(pos) = self.group_pos(gid) {
             let g = &mut self.groups[pos];
-            g.tabs.push(TabItem { hwnd, title });
-            g.active_index = g.tabs.len() - 1;
+            g.is_pseudo_maximized = target_max;
+            if g.saved_normal_rect.is_none() {
+                g.saved_normal_rect = target_saved_norm;
+            }
+            if let Some(r) = target_rect {
+                g.last_window_rect = Some(r);
+                // Guard for 550ms against Office's async phase-2 startup self-resize!
+                g.pending_geometry = Some(PendingGeometry {
+                    hwnd,
+                    rect: r,
+                    is_pseudo_maximized: target_max,
+                    expires_at: Instant::now() + Duration::from_millis(550),
+                });
+            }
+            if let Some(ref ri) = rename_info {
+                let insert_at = ri.tab_index.min(g.tabs.len());
+                g.tabs.insert(insert_at, TabItem { hwnd, title });
+                g.active_index = insert_at;
+            } else {
+                g.tabs.push(TabItem { hwnd, title });
+                g.active_index = g.tabs.len() - 1;
+            }
         }
         self.internal_switching = false;
 
@@ -353,8 +472,13 @@ impl TabManager {
             g.active_index = g.tabs.len() - 1;
         }
 
+        let is_renaming_this_group = self
+            .pending_rename
+            .as_ref()
+            .is_some_and(|pr| pr.group_id == gid && Instant::now() <= pr.expires_at);
+
         let next_hwnd = g.active_hwnd();
-        if was_active {
+        if was_active && !is_renaming_this_group {
             if let Some(next_h) = next_hwnd {
                 self.internal_switching = true;
                 if let Some(r) = fallback_rect {
@@ -364,7 +488,9 @@ impl TabManager {
                 self.internal_switching = false;
             }
         }
-        self.update_tab_bar(gid, true, true);
+        if !is_renaming_this_group {
+            self.update_tab_bar(gid, true, true);
+        }
     }
 
     pub fn on_title_changed(&mut self, hwnd: HWND) {
@@ -426,6 +552,7 @@ impl TabManager {
         if let Some(g) = self.groups.iter_mut().find(|g| g.active_hwnd() == Some(hwnd)) {
             g.is_moving_sizing = true;
             g.is_pseudo_maximized = false;
+            g.pending_geometry = None;
         }
     }
 
@@ -447,13 +574,74 @@ impl TabManager {
         if self.internal_switching {
             return;
         }
-        let gid = self
-            .groups
-            .iter()
-            .find(|g| g.active_hwnd() == Some(hwnd))
-            .map(|g| g.id);
-        if let Some(gid) = gid {
-            self.update_tab_bar(gid, false, false);
+        let pos = self.groups.iter().position(|g| g.active_hwnd() == Some(hwnd));
+        let Some(pos) = pos else {
+            return;
+        };
+
+        // If a brand-new or renamed Office window tries to self-resize during its async phase-2 startup,
+        // immediately re-enforce our expected geometry so it NEVER shrinks or jumps!
+        let enforce_info = self.groups[pos].pending_geometry.as_ref().and_then(|pg| {
+            if pg.hwnd == hwnd && Instant::now() <= pg.expires_at && !self.groups[pos].is_moving_sizing {
+                Some((pg.rect, pg.is_pseudo_maximized))
+            } else {
+                None
+            }
+        });
+        if let Some((expected_rect, expected_max)) = enforce_info {
+            let drifted = get_outer_rect(hwnd).is_some_and(|cur| {
+                (cur.left - expected_rect.left).abs() > 4
+                    || (cur.top - expected_rect.top).abs() > 4
+                    || (cur.right - expected_rect.right).abs() > 4
+                    || (cur.bottom - expected_rect.bottom).abs() > 4
+            }) || is_window_maximized(hwnd);
+            if drifted {
+                let gid = self.groups[pos].id;
+                self.internal_switching = true;
+                apply_outer_rect(hwnd, expected_rect);
+                self.groups[pos].is_pseudo_maximized = expected_max;
+                self.internal_switching = false;
+                self.update_tab_bar(gid, true, false);
+                return;
+            }
+        } else if self.groups[pos].pending_geometry.is_some() {
+            self.groups[pos].pending_geometry = None;
+        }
+
+        // Zero-allocation fast path: during drags, only query visible bounds + DPI and move bar (x, y).
+        // No String clones, no sync_tabs, no monitor/registry queries, no CPU repaints!
+        let Some(vis_rect) = get_visible_rect(hwnd) else {
+            return;
+        };
+        if vis_rect.left <= -10000 || vis_rect.top <= -10000 {
+            return;
+        }
+
+        let dpi = get_window_dpi(hwnd);
+        let bar_height = ((30 * dpi) / 96).max(24) as i32;
+        let new_x = vis_rect.left;
+        let new_y = vis_rect.top - bar_height;
+        let new_w = vis_rect.right - vis_rect.left;
+        let new_h = bar_height;
+
+        let g = &mut self.groups[pos];
+        let old_w = g.last_bar_rect.right - g.last_bar_rect.left;
+        let old_h = g.last_bar_rect.bottom - g.last_bar_rect.top;
+
+        if new_w == old_w && new_h == old_h && dpi == g.last_dpi && is_window_visible(g.tab_bar.hwnd()) {
+            if new_x != g.last_bar_rect.left || new_y != g.last_bar_rect.top {
+                g.last_bar_rect = RECT {
+                    left: new_x,
+                    top: new_y,
+                    right: new_x + new_w,
+                    bottom: new_y + new_h,
+                };
+                g.tab_bar.move_pos_only(new_x, new_y);
+            }
+        } else {
+            // Width, height, or DPI changed (e.g. crossed onto Monitor 2 or resized) -> full update once
+            let gid = g.id;
+            self.update_tab_bar(gid, true, false);
         }
     }
 
@@ -528,22 +716,32 @@ impl TabManager {
         self.update_tab_bar(group_id, true, true);
     }
 
-    pub fn reorder_tab(&mut self, group_id: usize, from_idx: usize, to_idx: usize) {
+    pub fn reorder_tab(&mut self, group_id: usize, from_idx: usize, insert_slot: usize) {
         let Some(pos) = self.group_pos(group_id) else {
             return;
         };
         let g = &mut self.groups[pos];
-        if from_idx >= g.tabs.len() || to_idx >= g.tabs.len() || from_idx == to_idx {
+        let len = g.tabs.len();
+        if from_idx >= len || insert_slot > len {
             return;
         }
+        // Dropping right before or right after the same tab is a no-op
+        if insert_slot == from_idx || insert_slot == from_idx + 1 {
+            return;
+        }
+        let target_idx = if insert_slot > from_idx {
+            insert_slot - 1
+        } else {
+            insert_slot
+        };
         let item = g.tabs.remove(from_idx);
-        g.tabs.insert(to_idx, item);
+        g.tabs.insert(target_idx, item);
 
         if g.active_index == from_idx {
-            g.active_index = to_idx;
-        } else if from_idx < g.active_index && to_idx >= g.active_index {
+            g.active_index = target_idx;
+        } else if from_idx < g.active_index && target_idx >= g.active_index {
             g.active_index -= 1;
-        } else if from_idx > g.active_index && to_idx <= g.active_index {
+        } else if from_idx > g.active_index && target_idx <= g.active_index {
             g.active_index += 1;
         }
 
@@ -552,8 +750,94 @@ impl TabManager {
         g.tab_bar.repaint();
     }
 
+    /// Finds another tab bar of the SAME `OfficeApp` currently under `screen_pt`.
+    pub fn find_merge_target_bar(&self, src_group_id: usize, screen_pt: POINT) -> Option<(usize, HWND)> {
+        let src_pos = self.group_pos(src_group_id)?;
+        let src_app = self.groups[src_pos].app;
+        self.groups
+            .iter()
+            .find(|g| {
+                g.id != src_group_id
+                    && g.app == src_app
+                    && screen_pt.x >= g.last_bar_rect.left
+                    && screen_pt.x <= g.last_bar_rect.right
+                    && screen_pt.y >= g.last_bar_rect.top - 10
+                    && screen_pt.y <= g.last_bar_rect.bottom + 10
+            })
+            .map(|g| (g.id, g.tab_bar.hwnd()))
+    }
+
+    /// Moves a single tab from `src_group_id` into `dst_group_id` at `insert_slot`.
+    pub fn move_tab_to_group(
+        &mut self,
+        src_group_id: usize,
+        tab_idx: usize,
+        dst_group_id: usize,
+        insert_slot: usize,
+    ) {
+        if src_group_id == dst_group_id {
+            self.reorder_tab(src_group_id, tab_idx, insert_slot);
+            return;
+        }
+        let Some(src_pos) = self.group_pos(src_group_id) else {
+            return;
+        };
+        if tab_idx >= self.groups[src_pos].tabs.len() {
+            return;
+        }
+        let was_src_active = self.groups[src_pos].active_index == tab_idx;
+        let src_old_rect = self.groups[src_pos].last_window_rect;
+        let item = self.groups[src_pos].tabs.remove(tab_idx);
+
+        if tab_idx < self.groups[src_pos].active_index {
+            self.groups[src_pos].active_index -= 1;
+        } else if !self.groups[src_pos].tabs.is_empty()
+            && self.groups[src_pos].active_index >= self.groups[src_pos].tabs.len()
+        {
+            self.groups[src_pos].active_index = self.groups[src_pos].tabs.len() - 1;
+        }
+        let src_remaining = self.groups[src_pos].active_hwnd();
+
+        let Some(dst_pos) = self.group_pos(dst_group_id) else {
+            return;
+        };
+        let dst_old_active = self.groups[dst_pos].active_hwnd();
+        let dst_rect = dst_old_active
+            .and_then(get_outer_rect)
+            .filter(|r| r.left > -10000 && r.top > -10000)
+            .or(self.groups[dst_pos].last_window_rect);
+
+        self.internal_switching = true;
+        if was_src_active {
+            if let Some(rem) = src_remaining {
+                if let Some(r) = src_old_rect {
+                    apply_outer_rect(rem, r);
+                }
+                show_and_activate(rem);
+            }
+        }
+        if let Some(old_dst) = dst_old_active {
+            park_window_offscreen(old_dst);
+        }
+        if let Some(r) = dst_rect {
+            apply_outer_rect(item.hwnd, r);
+        }
+        show_and_activate(item.hwnd);
+
+        let slot = insert_slot.min(self.groups[dst_pos].tabs.len());
+        self.groups[dst_pos].tabs.insert(slot, item);
+        self.groups[dst_pos].active_index = slot;
+        self.internal_switching = false;
+
+        self.remove_empty_groups();
+        if self.group_pos(src_group_id).is_some() {
+            self.update_tab_bar(src_group_id, true, true);
+        }
+        self.update_tab_bar(dst_group_id, true, true);
+    }
+
     /// Detaches a tab out of `group_id` into a brand-new independent window group positioned
-    /// right under `cursor_screen`, returning the new group's tab bar HWND so dragging can continue seamlessly!
+    /// at `cursor_screen`.
     pub fn detach_tab(
         &mut self,
         group_id: usize,
@@ -622,19 +906,24 @@ impl TabManager {
             ng.active_index = 0;
             ng.last_window_rect = Some(detached_rect);
             ng.is_pseudo_maximized = false;
+            ng.pending_geometry = Some(PendingGeometry {
+                hwnd: item.hwnd,
+                rect: detached_rect,
+                is_pseudo_maximized: false,
+                expires_at: Instant::now() + Duration::from_millis(500),
+            });
         }
 
         self.internal_switching = true;
-        // Reveal remaining tab in old group if we detached the active tab
+        // Restore remaining tab in old group WITHOUT stealing foreground focus from the newly detached tab!
         if was_active {
             if let Some(rem) = remaining_active {
                 if let Some(r) = old_rect {
                     apply_outer_rect(rem, r);
                 }
-                show_and_activate(rem);
             }
         }
-        // Place and activate the detached tab at the cursor
+        // Place and activate ONLY the newly detached tab at the cursor
         apply_outer_rect(item.hwnd, detached_rect);
         show_and_activate(item.hwnd);
         self.internal_switching = false;
@@ -642,79 +931,16 @@ impl TabManager {
         self.update_tab_bar(group_id, true, true);
         self.update_tab_bar(new_gid, true, true);
 
-        let new_bar_hwnd = self
-            .group_pos(new_gid)
-            .map(|p| self.groups[p].tab_bar.hwnd())?;
-        Some((new_gid, new_bar_hwnd))
-    }
-
-    /// If a tab bar drag ends directly over another tab bar of the SAME OfficeApp,
-    /// merge `src_group_id`'s tabs into `dst_group_id` (just like re-docking a Chrome tab!).
-    pub fn try_merge_group_at_point(&mut self, src_group_id: usize, screen_pt: POINT) -> bool {
-        let Some(src_pos) = self.group_pos(src_group_id) else {
-            return false;
-        };
-        let src_app = self.groups[src_pos].app;
-
-        let target_gid = self
-            .groups
-            .iter()
-            .find(|g| {
-                g.id != src_group_id
-                    && g.app == src_app
-                    && screen_pt.x >= g.last_bar_rect.left
-                    && screen_pt.x <= g.last_bar_rect.right
-                    && screen_pt.y >= g.last_bar_rect.top - 12
-                    && screen_pt.y <= g.last_bar_rect.bottom + 12
-            })
-            .map(|g| g.id);
-
-        let Some(dst_gid) = target_gid else {
-            return false;
-        };
-
-        let Some(src_pos) = self.group_pos(src_group_id) else {
-            return false;
-        };
-        let mut src_group = self.groups.remove(src_pos);
-        src_group.tab_bar.destroy();
-
-        let src_active_hwnd = src_group.active_hwnd();
-        let moved_tabs = src_group.tabs;
-
-        let Some(dst_pos) = self.group_pos(dst_gid) else {
-            return false;
-        };
-        let dst_old_active = self.groups[dst_pos].active_hwnd();
-        let dst_rect = dst_old_active
-            .and_then(get_outer_rect)
-            .filter(|r| r.left > -10000 && r.top > -10000)
-            .or(self.groups[dst_pos].last_window_rect);
-
-        self.internal_switching = true;
-        if let Some(old_dst) = dst_old_active {
-            park_window_offscreen(old_dst);
-        }
-        let mut new_active_idx = self.groups[dst_pos].tabs.len();
-        for tab in moved_tabs {
-            let is_src_active = Some(tab.hwnd) == src_active_hwnd;
-            let idx = self.groups[dst_pos].tabs.len();
-            if is_src_active {
-                new_active_idx = idx;
-                if let Some(r) = dst_rect {
-                    apply_outer_rect(tab.hwnd, r);
-                }
-                show_and_activate(tab.hwnd);
-            } else {
-                park_window_offscreen(tab.hwnd);
+        // Guarantee the newly detached tab bar is immediately visible & above the detached window
+        if let Some(npos) = self.group_pos(new_gid) {
+            let bar_hwnd = self.groups[npos].tab_bar.hwnd();
+            if !bar_hwnd.is_invalid() {
+                sync_bar_z_order(bar_hwnd, item.hwnd, true);
+                self.groups[npos].tab_bar.repaint();
             }
-            self.groups[dst_pos].tabs.push(tab);
+            return Some((new_gid, bar_hwnd));
         }
-        self.groups[dst_pos].active_index = new_active_idx;
-        self.internal_switching = false;
-
-        self.update_tab_bar(dst_gid, true, true);
-        true
+        None
     }
 
     pub fn minimize_group(&mut self, group_id: usize) {
@@ -777,6 +1003,20 @@ impl TabManager {
         self.update_tab_bar(group_id, true, true);
     }
 
+    pub fn new_tab_in_group(&mut self, group_id: usize) {
+        let Some(pos) = self.group_pos(group_id) else {
+            return;
+        };
+        if let Some(active) = self.groups[pos].active_hwnd() {
+            // Move this group to the end so the newly created Office window joins THIS group
+            if pos + 1 < self.groups.len() {
+                let grp = self.groups.remove(pos);
+                self.groups.push(grp);
+            }
+            office::send_ctrl_n(active);
+        }
+    }
+
     pub fn close_tab(&mut self, group_id: usize, index: usize) {
         let Some(pos) = self.group_pos(group_id) else {
             return;
@@ -816,30 +1056,32 @@ impl TabManager {
         }
     }
 
-    pub fn close_other_tabs(&mut self, group_id: usize, keep_index: usize) {
+    pub fn close_other_tabs_keep_active(&mut self, group_id: usize) {
         let Some(pos) = self.group_pos(group_id) else {
             return;
         };
-        if keep_index >= self.groups[pos].tabs.len() {
-            return;
-        }
-        if self.groups[pos].active_index != keep_index {
-            self.switch_to_tab(group_id, keep_index);
-        }
+        let keep_idx = self.groups[pos].active_index;
+        let fallback = self.groups[pos].last_window_rect;
         let others: Vec<HWND> = self.groups[pos]
             .tabs
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i != keep_index)
+            .filter(|(i, _)| *i != keep_idx)
             .map(|(_, t)| t.hwnd)
             .collect();
+        for h in &others {
+            if is_window_offscreen(*h) {
+                restore_window_to_rect(*h, fallback);
+            }
+        }
         for h in others {
             office::close_office_window(h);
         }
     }
 
-    /// Dragging the empty space of a tab bar moves its active Office window smoothly!
-    pub fn drag_active_window_by(&mut self, group_id: usize, dx: i32, dy: i32) {
+    /// Moves BOTH the active Office window AND its tab bar in a SINGLE atomic DWM frame
+    /// via `DeferWindowPos` (zero allocations, zero repaints, zero 1-frame lag, never sticky!).
+    pub fn drag_active_window_by(&mut self, group_id: usize, dx: i32, dy: i32, cursor_pt: POINT) {
         let Some(pos) = self.group_pos(group_id) else {
             return;
         };
@@ -849,43 +1091,82 @@ impl TabManager {
         if !is_window_alive(active) || is_window_minimized(active) {
             return;
         }
-        // If dragging a pseudo-maximized window, un-maximize it to normal size first (like Chrome!)
+
+        // If dragging a pseudo-maximized window, smoothly un-maximize it centered under cursor first
         if self.groups[pos].is_pseudo_maximized {
             self.groups[pos].is_pseudo_maximized = false;
             if let Some(nr) = self.groups[pos].saved_normal_rect {
-                let w = nr.right - nr.left;
-                let h = nr.bottom - nr.top;
-                let mut cur = RECT::default();
-                if unsafe { GetWindowRect(active, &mut cur) }.is_ok() {
-                    let new_r = RECT {
-                        left: cur.left + dx,
-                        top: cur.top + dy,
-                        right: cur.left + dx + w,
-                        bottom: cur.top + dy + h,
-                    };
-                    self.internal_switching = true;
-                    apply_outer_rect(active, new_r);
-                    self.internal_switching = false;
-                    self.update_tab_bar(group_id, true, false);
-                    return;
-                }
+                let w = (nr.right - nr.left).max(600);
+                let h = (nr.bottom - nr.top).max(400);
+                let new_r = RECT {
+                    left: cursor_pt.x - w / 2,
+                    top: cursor_pt.y,
+                    right: cursor_pt.x - w / 2 + w,
+                    bottom: cursor_pt.y + h,
+                };
+                self.internal_switching = true;
+                apply_outer_rect(active, new_r);
+                self.internal_switching = false;
+                self.update_tab_bar(group_id, true, false);
+                return;
             }
         }
+
+        let bar_hwnd = self.groups[pos].tab_bar.hwnd();
+        let new_bar_x = self.groups[pos].last_bar_rect.left + dx;
+        let new_bar_y = self.groups[pos].last_bar_rect.top + dy;
+        let bar_w = self.groups[pos].last_bar_rect.right - self.groups[pos].last_bar_rect.left;
+        let bar_h = self.groups[pos].last_bar_rect.bottom - self.groups[pos].last_bar_rect.top;
+
+        let mut win_r = RECT::default();
+        if unsafe { GetWindowRect(active, &mut win_r) }.is_err() {
+            return;
+        }
+
+        self.internal_switching = true;
         unsafe {
-            let mut r = RECT::default();
-            if GetWindowRect(active, &mut r).is_ok() {
-                let _ = SetWindowPos(
+            if let Ok(hdwp) = BeginDeferWindowPos(2) {
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                let hdwp = DeferWindowPos(
+                    hdwp,
                     active,
                     HWND::default(),
-                    r.left + dx,
-                    r.top + dy,
+                    win_r.left + dx,
+                    win_r.top + dy,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                    flags,
+                )
+                .unwrap_or(hdwp);
+                let hdwp = if !bar_hwnd.is_invalid() {
+                    DeferWindowPos(
+                        hdwp,
+                        bar_hwnd,
+                        HWND::default(),
+                        new_bar_x,
+                        new_bar_y,
+                        0,
+                        0,
+                        flags,
+                    )
+                    .unwrap_or(hdwp)
+                } else {
+                    hdwp
+                };
+                let _ = EndDeferWindowPos(hdwp);
             }
         }
-        self.update_tab_bar(group_id, false, false);
+        self.groups[pos].last_bar_rect = RECT {
+            left: new_bar_x,
+            top: new_bar_y,
+            right: new_bar_x + bar_w,
+            bottom: new_bar_y + bar_h,
+        };
+        self.internal_switching = false;
+    }
+
+    pub fn finish_window_drag(&mut self, group_id: usize) {
+        self.update_tab_bar(group_id, false, true);
     }
 
     pub fn update_tab_bar(&mut self, group_id: usize, force_repaint: bool, sync_z: bool) {

@@ -6,6 +6,10 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    VK_CONTROL,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
     GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
@@ -155,6 +159,7 @@ pub fn get_clean_title(hwnd: HWND, app: OfficeApp) -> String {
 }
 
 /// Returns the visible window bounds (excluding invisible DWM drop-shadow borders).
+/// Guards against stale off-screen DWM bounds immediately after moving a window back on-screen.
 pub fn get_visible_rect(hwnd: HWND) -> Option<RECT> {
     let mut rect = RECT::default();
     let hr = unsafe {
@@ -165,7 +170,12 @@ pub fn get_visible_rect(hwnd: HWND) -> Option<RECT> {
             size_of::<RECT>() as u32,
         )
     };
-    if hr.is_ok() && rect.right > rect.left && rect.bottom > rect.top {
+    if hr.is_ok()
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+        && rect.left > -10000
+        && rect.top > -10000
+    {
         return Some(rect);
     }
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
@@ -399,6 +409,38 @@ pub fn close_office_window(hwnd: HWND) {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+    }
+}
+
+/// Activates `hwnd` and sends `Ctrl+N` via `SendInput` to create a new blank Word/Excel/PowerPoint document.
+pub fn send_ctrl_n(hwnd: HWND) {
+    if !is_window_alive(hwnd) {
+        return;
+    }
+    show_and_activate(hwnd);
+    unsafe {
+        let make_key = |vk: VIRTUAL_KEY, key_up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: if key_up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        let vk_n = VIRTUAL_KEY(0x4E); // 'N'
+        let inputs = [
+            make_key(VK_CONTROL, false),
+            make_key(vk_n, false),
+            make_key(vk_n, true),
+            make_key(VK_CONTROL, true),
+        ];
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
     }
 }
 
