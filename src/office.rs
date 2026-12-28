@@ -359,8 +359,18 @@ pub fn fit_window_below_bar_on_work_area(hwnd: HWND, work: RECT) {
     }
 }
 
-/// Applies an exact outer `RECT` to `target` (used when switching tabs or restoring a closed tab's successor).
+/// Applies an exact outer `RECT` to `target` without changing Z-order.
 pub fn apply_outer_rect(target: HWND, rect: RECT) {
+    apply_outer_rect_inner(target, rect, false);
+}
+
+/// Applies an exact outer `RECT` to `target` AND lifts it to `HWND_TOP` (without stealing focus).
+/// Essential when unparking a window that was previously sent to `HWND_BOTTOM`!
+pub fn apply_outer_rect_on_top(target: HWND, rect: RECT) {
+    apply_outer_rect_inner(target, rect, true);
+}
+
+fn apply_outer_rect_inner(target: HWND, rect: RECT, lift_to_top: bool) {
     if !is_window_alive(target) || rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
@@ -368,14 +378,19 @@ pub fn apply_outer_rect(target: HWND, rect: RECT) {
         if IsZoomed(target).as_bool() || IsIconic(target).as_bool() {
             let _ = ShowWindow(target, SW_RESTORE);
         }
+        let (insert_after, flags) = if lift_to_top {
+            (HWND_TOP, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        } else {
+            (HWND::default(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        };
         let _ = SetWindowPos(
             target,
-            HWND::default(),
+            insert_after,
             rect.left,
             rect.top,
             rect.right - rect.left,
             rect.bottom - rect.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            flags,
         );
     }
 }

@@ -8,7 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::office::{
-    self, apply_outer_rect, bar_height_for_dpi, fit_window_below_bar,
+    self, apply_outer_rect, apply_outer_rect_on_top, bar_height_for_dpi, fit_window_below_bar,
     fit_window_below_bar_on_work_area, get_clean_title, get_monitor_work_area,
     get_monitor_work_area_for_point, get_onscreen_outer_rect, get_outer_rect, get_visible_rect,
     get_window_dpi, is_rect_onscreen, is_valid_office_window, is_window_alive,
@@ -1007,16 +1007,17 @@ impl TabManager {
         }
 
         self.internal_switching = true;
-        // Restore remaining tab in old group WITHOUT stealing foreground focus from the newly detached tab!
+        // Restore remaining tab in old group AND lift it above background apps (e.g. browser)
+        // WITHOUT stealing focus, then activate the newly detached tab right on top of it!
         if was_active {
             if let Some(rem) = remaining_active {
                 if let Some(r) = old_rect {
-                    apply_outer_rect(rem, r);
+                    apply_outer_rect_on_top(rem, r);
                 }
             }
         }
-        // Place and activate ONLY the newly detached tab at the cursor
-        apply_outer_rect(item.hwnd, detached_rect);
+        // Place and activate ONLY the newly detached tab at the cursor (above `rem`)
+        apply_outer_rect_on_top(item.hwnd, detached_rect);
         show_and_activate(item.hwnd);
         self.internal_switching = false;
 
