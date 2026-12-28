@@ -11,8 +11,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::office::{
-    self, apply_outer_rect, fit_window_below_bar, get_clean_title, get_monitor_work_area,
-    get_outer_rect, get_visible_rect, get_window_dpi, is_valid_office_window, is_window_alive,
+    self, apply_outer_rect, fit_window_below_bar, fit_window_below_bar_on_work_area,
+    get_clean_title, get_monitor_work_area, get_monitor_work_area_for_point, get_outer_rect,
+    get_visible_rect, get_window_dpi, is_valid_office_window, is_window_alive,
     is_window_maximized, is_window_minimized, is_window_offscreen, is_window_visible,
     park_window_offscreen, restore_window_to_rect, show_and_activate, sync_bar_z_order,
     sync_window_placement, OfficeApp,
@@ -90,6 +91,9 @@ pub struct TabManager {
     pub groups: Vec<TabGroup>,
     next_group_id: usize,
     pub pending_rename: Option<PendingRename>,
+    /// Remembers the last monitor work area used by each OfficeApp (Word/Excel/PPT)
+    /// so reopening an app or opening additional files stays on Monitor 1 / Monitor 2!
+    last_app_work_area: [Option<RECT>; 3],
     /// Guard to avoid reacting to our own ShowWindow/SetWindowPos transitions
     pub internal_switching: bool,
 }
@@ -104,6 +108,7 @@ pub fn init_manager() {
             groups: Vec::new(),
             next_group_id: 1,
             pending_rename: None,
+            last_app_work_area: [None, None, None],
             internal_switching: false,
         };
         mgr.initial_scan();
@@ -133,6 +138,14 @@ pub fn restore_all_and_cleanup() {
 }
 
 impl TabManager {
+    fn app_slot(app: OfficeApp) -> usize {
+        match app {
+            OfficeApp::Word => 0,
+            OfficeApp::Excel => 1,
+            OfficeApp::PowerPoint => 2,
+        }
+    }
+
     fn alloc_group(&mut self, app: OfficeApp) -> usize {
         let id = self.next_group_id;
         self.next_group_id += 1;
@@ -411,7 +424,11 @@ impl TabManager {
             }
         };
 
-        let (prev_active, inherited_rect, inherited_max, inherited_saved_norm) =
+        let is_brand_new_group = self
+            .group_pos(gid)
+            .is_some_and(|p| self.groups[p].tabs.is_empty());
+
+        let (prev_active, inherited_rect, inherited_max, inherited_saved_norm, inherited_work) =
             if let Some(p) = self.group_pos(gid) {
                 let g = &self.groups[p];
                 let prev = g.active_hwnd();
@@ -419,30 +436,62 @@ impl TabManager {
                     .and_then(get_outer_rect)
                     .filter(|r| r.left > -10000 && r.top > -10000)
                     .or(g.last_window_rect);
-                (prev, rect, g.is_pseudo_maximized, g.saved_normal_rect)
+                let work = prev
+                    .filter(|&h| is_window_alive(h) && !is_window_offscreen(h))
+                    .map(get_monitor_work_area)
+                    .or_else(|| {
+                        rect.map(|r| {
+                            get_monitor_work_area_for_point(POINT {
+                                x: (r.left + r.right) / 2,
+                                y: (r.top + r.bottom) / 2,
+                            })
+                        })
+                    })
+                    .or(self.last_app_work_area[Self::app_slot(app)]);
+                (prev, rect, g.is_pseudo_maximized, g.saved_normal_rect, work)
             } else {
-                (None, None, false, None)
+                (
+                    None,
+                    None,
+                    false,
+                    None,
+                    self.last_app_work_area[Self::app_slot(app)],
+                )
             };
 
         let target_rect = rename_info
             .as_ref()
             .and_then(|ri| ri.target_rect)
             .or(inherited_rect);
-        let target_max = rename_info
-            .as_ref()
-            .map(|ri| ri.is_pseudo_maximized)
-            .unwrap_or(inherited_max);
+        // Default first window of a brand-new group to maximized below tab bar,
+        // and preserve maximized state when adding tabs to an existing group!
+        let target_max = if let Some(ref ri) = rename_info {
+            ri.is_pseudo_maximized
+        } else if is_brand_new_group {
+            true
+        } else {
+            inherited_max
+        };
         let target_saved_norm = rename_info
             .as_ref()
             .and_then(|ri| ri.saved_normal_rect)
             .or(inherited_saved_norm);
+        let target_work = rename_info
+            .as_ref()
+            .and_then(|ri| ri.target_rect)
+            .map(|r| {
+                get_monitor_work_area_for_point(POINT {
+                    x: (r.left + r.right) / 2,
+                    y: (r.top + r.bottom) / 2,
+                })
+            })
+            .or(inherited_work)
+            .unwrap_or_else(|| get_monitor_work_area(hwnd));
 
         self.internal_switching = true;
         if target_max {
-            // Group is maximized: fit the new window pixel-flush below the tab bar on its monitor
-            let dpi = get_window_dpi(hwnd);
-            let bar_height = ((30 * dpi) / 96).max(24) as i32;
-            fit_window_below_bar(hwnd, bar_height);
+            // Fit pixel-flush below the tab bar ON THE GROUP'S MONITOR (Monitor 1 or Monitor 2)!
+            fit_window_below_bar_on_work_area(hwnd, target_work);
         } else if let Some(r) = target_rect {
             apply_outer_rect(hwnd, r);
         } else if let Some(prev) = prev_active {
@@ -1287,6 +1336,9 @@ impl TabManager {
                 }
             }
         }
+
+        let app_slot = Self::app_slot(self.groups[pos].app);
+        self.last_app_work_area[app_slot] = Some(work_area);
 
         let g = &mut self.groups[pos];
         if let Some(outer) = get_outer_rect(active) {

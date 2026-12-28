@@ -3,7 +3,7 @@ use std::mem::size_of;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -252,22 +252,62 @@ pub fn get_outer_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-/// Fits a window cleanly below the tab bar when maximized on its current monitor,
-/// compensating for invisible Windows 10/11 DWM drop-shadow borders so it sits pixel-flush.
-pub fn fit_window_below_bar(hwnd: HWND, bar_height: i32) {
+pub fn get_monitor_work_area_for_point(pt: windows::Win32::Foundation::POINT) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        }
+    }
+}
+
+/// Fits a window cleanly below the tab bar on its current monitor.
+pub fn fit_window_below_bar(hwnd: HWND, _bar_height: i32) {
+    if !is_window_alive(hwnd) {
+        return;
+    }
+    let work = get_monitor_work_area(hwnd);
+    fit_window_below_bar_on_work_area(hwnd, work);
+}
+
+/// Moves `hwnd` onto the monitor defined by `work` and fits it pixel-flush below the tab bar,
+/// handling cross-monitor DPI transitions cleanly!
+pub fn fit_window_below_bar_on_work_area(hwnd: HWND, work: RECT) {
     if !is_window_alive(hwnd) {
         return;
     }
     unsafe {
-        let work = get_monitor_work_area(hwnd);
         if IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
 
-        // Compute invisible DWM frame border insets (typically 7px left/right/bottom on Win10/11).
-        // Clamp to realistic DWM shadow bounds (0..=16px scaled) so a 1-frame stale DWM rect after
-        // SW_RESTORE can NEVER produce a huge bogus left/top offset!
+        // Step 1: Move onto the target monitor first so Windows applies that monitor's DPI
+        let init_dpi = get_window_dpi(hwnd);
+        let init_bh = ((30 * init_dpi) / 96).max(24) as i32;
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            work.left + 16,
+            work.top + init_bh,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+
+        // Step 2: Re-query actual DPI & DWM border insets on the destination monitor
         let dpi = get_window_dpi(hwnd);
+        let bar_height = ((30 * dpi) / 96).max(24) as i32;
         let max_pad = ((16 * dpi) / 96).max(16) as i32;
         let mut win_rect = RECT::default();
         let (pad_l, pad_t, pad_r, pad_b) = if GetWindowRect(hwnd, &mut win_rect).is_ok() {
