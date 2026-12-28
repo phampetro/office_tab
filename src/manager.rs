@@ -4,9 +4,10 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetForegroundWindow, GetWindowRect,
-    ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetForegroundWindow, GetWindow,
+    GetWindowRect, ShowWindow, GW_HWNDPREV, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
 };
 
 use crate::office::{
@@ -301,22 +302,56 @@ impl TabManager {
             }
         }
 
-        // 3. Only sync tab bar if window visibility/geometry actually drifted (0% idle CPU!)
+        // 3. Self-heal visibility, Z-order, stuck drag flag, or drifted geometry (0% idle CPU!)
+        let lmb_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
         let ids: Vec<usize> = self.groups.iter().map(|g| g.id).collect();
         for gid in ids {
             if let Some(pos) = self.group_pos(gid) {
-                let g = &self.groups[pos];
-                if g.is_moving_sizing {
+                // Auto-clear stuck `is_moving_sizing` if Windows missed EVENT_SYSTEM_MOVESIZEEND
+                if self.groups[pos].is_moving_sizing && !lmb_down {
+                    self.groups[pos].is_moving_sizing = false;
+                }
+                if self.groups[pos].is_moving_sizing {
                     continue;
                 }
-                if let Some(active) = g.active_hwnd() {
-                    let bar_vis = is_window_visible(g.tab_bar.hwnd());
+                let active = self.groups[pos].active_hwnd();
+                let bar_hwnd = self.groups[pos].tab_bar.hwnd();
+                let last_bar = self.groups[pos].last_bar_rect;
+                if let Some(active) = active {
+                    let bar_vis = is_window_visible(bar_hwnd);
                     let should_vis = is_window_alive(active)
                         && is_window_visible(active)
                         && !is_window_minimized(active)
                         && !is_window_offscreen(active);
+
                     if bar_vis != should_vis {
-                        self.update_tab_bar(gid, false, true);
+                        self.update_tab_bar(gid, true, true);
+                        continue;
+                    }
+
+                    if should_vis {
+                        // Self-heal if Office drifted up over the tab bar or tab bar drifted off position
+                        let drifted = get_visible_rect(active).is_some_and(|vr| {
+                            let dpi = get_window_dpi(active);
+                            let bh = ((30 * dpi) / 96).max(24) as i32;
+                            let work = get_monitor_work_area(active);
+                            vr.top < work.top + bh
+                                || (vr.left - last_bar.left).abs() > 2
+                                || ((vr.top - bh) - last_bar.top).abs() > 2
+                                || ((vr.right - vr.left) - (last_bar.right - last_bar.left)).abs()
+                                    > 2
+                        });
+                        if drifted {
+                            self.update_tab_bar(gid, true, true);
+                        } else {
+                            // Self-heal Z-order if another window or Excel buried the tab bar
+                            let above_ok = unsafe { GetWindow(active, GW_HWNDPREV) }
+                                .map(|prev| prev == bar_hwnd)
+                                .unwrap_or(false);
+                            if !above_ok {
+                                sync_bar_z_order(bar_hwnd, active, true);
+                            }
+                        }
                     }
                 }
             }
@@ -619,29 +654,39 @@ impl TabManager {
 
         let dpi = get_window_dpi(hwnd);
         let bar_height = ((30 * dpi) / 96).max(24) as i32;
+        let work_area = get_monitor_work_area(hwnd);
         let new_x = vis_rect.left;
         let new_y = vis_rect.top - bar_height;
         let new_w = vis_rect.right - vis_rect.left;
         let new_h = bar_height;
+
+        // If Office moved above the tab-bar headroom (e.g. snapped/restored to y=0) while not dragging,
+        // fall through to `update_tab_bar` so Office is pushed down cleanly instead of putting the bar at y=-30!
+        if !self.groups[pos].is_moving_sizing && new_y < work_area.top {
+            let gid = self.groups[pos].id;
+            self.update_tab_bar(gid, true, true);
+            return;
+        }
 
         let g = &mut self.groups[pos];
         let old_w = g.last_bar_rect.right - g.last_bar_rect.left;
         let old_h = g.last_bar_rect.bottom - g.last_bar_rect.top;
 
         if new_w == old_w && new_h == old_h && dpi == g.last_dpi && is_window_visible(g.tab_bar.hwnd()) {
-            if new_x != g.last_bar_rect.left || new_y != g.last_bar_rect.top {
+            let clamped_y = new_y.max(work_area.top);
+            if new_x != g.last_bar_rect.left || clamped_y != g.last_bar_rect.top {
                 g.last_bar_rect = RECT {
                     left: new_x,
-                    top: new_y,
+                    top: clamped_y,
                     right: new_x + new_w,
-                    bottom: new_y + new_h,
+                    bottom: clamped_y + new_h,
                 };
-                g.tab_bar.move_pos_only(new_x, new_y);
+                g.tab_bar.move_pos_only(new_x, clamped_y);
             }
         } else {
             // Width, height, or DPI changed (e.g. crossed onto Monitor 2 or resized) -> full update once
             let gid = g.id;
-            self.update_tab_bar(gid, true, false);
+            self.update_tab_bar(gid, true, true);
         }
     }
 
