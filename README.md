@@ -34,7 +34,7 @@ Các add-in gom tab truyền thống cho Microsoft Office thường móc trực 
 | **Đổi tên trực tiếp & Mở thư mục** | Trên tab đang mở có sẵn 2 nút vector sắc nét:<br>• **Thư mục (`📁`):** Mở Windows Explorer và tô chọn đúng file.<br>• **Bút chì (`✎`):** Sửa tên file **trực tiếp ngay trên tab** (`Enter` để lưu, `Esc` để hủy).<br>• Hỗ trợ cả file lưu cục bộ lẫn file đồng bộ **OneDrive / SharePoint** (giải mã URL tiếng Việt có dấu). |
 | **Tạo tab mới & Đóng tab thông minh** | • Nút **`+`** sau tab cuối: mở nhanh file trắng mới (`Ctrl+N`).<br>• Nút **`▾`** cạnh nút thu nhỏ: **Đóng tab hiện tại** / **Đóng tất cả tab khác**.<br>• Nút **`×`** góc phải cửa sổ: tự hỏi xác nhận đóng **1 tab hiện tại** hay **tất cả tab** khi có từ 2 tab trở lên. |
 | **Hiển thị tinh tế** | • Tên file dài tự rút gọn `...` **ở giữa** để đọc được cả phần đầu lẫn hậu tố phiên bản.<br>• Rê chuột hiện **Tooltip** xem đầy đủ tên file.<br>• Tự động theo **Dark / Light Mode** của Windows. |
-| **Khay hệ thống (System Tray)** | Gọn gàng với 2 mục: bật/tắt **Khởi động cùng Windows** và **Thoát** (luôn tự động khôi phục toàn bộ cửa sổ Office khi thoát hoặc gặp sự cố). |
+| **Khay hệ thống (System Tray)** | Gọn gàng với 3 mục: bật/tắt **Khởi động cùng Windows**, chuyển nhanh ngôn ngữ **Tiếng Việt ↔ English** (tự lưu thiết lập), và **Thoát** (luôn tự động khôi phục toàn bộ cửa sổ Office khi thoát hoặc gặp sự cố). |
 
 ---
 
@@ -66,7 +66,8 @@ office_tab/
     ├── manager.rs       # Quản lý đa nhóm tab, tách/gộp, giữ khung cửa sổ & DeferWindowPos
     ├── tab_bar.rs       # Vẽ thanh tab GDI double-buffered, middle-ellipsis, tooltip, ghost drag
     ├── file_ops.rs      # Truy vấn Windows ROT (Local & OneDrive), mở Explorer, sửa tên inline
-    └── tray.rs          # Icon System Tray, khởi động cùng Windows (Registry HKCU) & thoát an toàn
+    ├── i18n.rs          # Song ngữ Tiếng Việt / English (lưu Registry HKCU)
+    └── tray.rs          # Icon System Tray, khởi động cùng Windows & chuyển ngôn ngữ EN/VI
 ```
 
 ---

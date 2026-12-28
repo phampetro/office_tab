@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
+use crate::i18n;
 use crate::office::{close_office_window, is_window_alive, show_and_activate, OfficeApp};
 
 const INLINE_HOST_CLASS: PCWSTR = w!("OfficeTabRsInlineRenameHost");
@@ -239,10 +240,7 @@ pub fn rename_open_office_file(
 
     const INVALID_CHARS: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
     if cleaned.chars().any(|c| INVALID_CHARS.contains(&c)) {
-        show_warning(
-            owner_hwnd,
-            "Tên file không được chứa ký tự đặc biệt: \\ / : * ? \" < > |",
-        );
+        show_warning(owner_hwnd, i18n::tr().warn_invalid_chars);
         return;
     }
 
@@ -269,10 +267,7 @@ pub fn rename_open_office_file(
         return;
     }
     if new_path.exists() {
-        show_warning(
-            owner_hwnd,
-            &format!("File \"{}\" đã tồn tại trong thư mục này.", new_file_name),
-        );
+        show_warning(owner_hwnd, &i18n::fmt_file_exists(&new_file_name));
         return;
     }
 
@@ -317,10 +312,7 @@ pub fn rename_open_office_file(
                     }
                 }
                 // Rename failed (e.g. file locked by another app / OneDrive) -> notify & reopen old file
-                show_warning(
-                    owner,
-                    &format!("Không thể đổi tên file (file đang bị khóa):\n{}", last_err),
-                );
+                show_warning(owner, &i18n::fmt_file_locked(&last_err));
                 let wide: Vec<u16> = old_path
                     .to_string_lossy()
                     .encode_utf16()

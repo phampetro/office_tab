@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::file_ops;
+use crate::i18n;
 use crate::manager::{self, TabItem};
 use crate::office::OfficeApp;
 
@@ -279,13 +280,14 @@ impl TabBarRenderState {
     }
 
     fn tooltip_for(&self, target: HitTarget) -> Option<String> {
+        let s = i18n::tr();
         match target {
             HitTarget::Tab(idx) => self.tabs.get(idx).map(|t| t.title.clone()),
-            HitTarget::FolderBtn(_) => Some("Mở thư mục chứa file".to_string()),
-            HitTarget::RenameBtn(_) => Some("Đổi tên file".to_string()),
-            HitTarget::CloseBtn(_) => Some("Đóng tab".to_string()),
-            HitTarget::NewTabBtn => Some("Tạo tab mới (Ctrl+N)".to_string()),
-            HitTarget::BarMenuBtn => Some("Tùy chọn đóng tab".to_string()),
+            HitTarget::FolderBtn(_) => Some(s.tip_open_folder.to_string()),
+            HitTarget::RenameBtn(_) => Some(s.tip_rename.to_string()),
+            HitTarget::CloseBtn(_) => Some(s.tip_close_tab.to_string()),
+            HitTarget::NewTabBtn => Some(s.tip_new_tab.to_string()),
+            HitTarget::BarMenuBtn => Some(s.tip_close_menu.to_string()),
             _ => None,
         }
     }
@@ -1499,10 +1501,7 @@ fn trigger_open_folder(bar_hwnd: HWND, group_id: usize, tab_idx: usize) {
         match file_ops::find_office_file_path(app, &title) {
             Some(path) => file_ops::open_containing_folder(&path),
             None => {
-                file_ops::show_warning(
-                    bar_hwnd,
-                    "File này chưa được lưu trên máy nên chưa có thư mục chứa.",
-                );
+                file_ops::show_warning(bar_hwnd, i18n::tr().warn_not_saved_folder);
             }
         }
     }
@@ -1558,10 +1557,7 @@ fn trigger_rename_file(bar_hwnd: HWND, group_id: usize, tab_idx: usize) {
                 }
             }
             None => {
-                file_ops::show_warning(
-                    bar_hwnd,
-                    "Không tìm thấy đường dẫn file trên máy.\nVui lòng lưu (Save) file này trước khi đổi tên.",
-                );
+                file_ops::show_warning(bar_hwnd, i18n::tr().warn_not_saved_rename);
             }
         }
     }
@@ -1571,17 +1567,18 @@ unsafe fn show_bar_close_menu(bar_hwnd: HWND, group_id: usize) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
+    let s = i18n::tr();
     let _ = AppendMenuW(
         menu,
         MF_STRING,
         CMD_CLOSE_CURRENT as usize,
-        w!("Đóng tab hiện tại"),
+        s.menu_close_current,
     );
     let _ = AppendMenuW(
         menu,
         MF_STRING,
         CMD_CLOSE_OTHERS as usize,
-        w!("Đóng tất cả tab khác"),
+        s.menu_close_others,
     );
 
     let anchor = BAR_STATES.with(|map| {
@@ -1629,17 +1626,15 @@ unsafe fn handle_window_close_button(bar_hwnd: HWND, group_id: usize) {
         return;
     }
 
-    let msg: Vec<u16> = format!(
-        "Cửa sổ này đang mở {} tab.\n\n• Chọn [Yes] để đóng TẤT CẢ {} tab\n• Chọn [No] để chỉ đóng tab hiện tại (\"{}\")\n• Chọn [Cancel] để hủy\0",
-        count, count, active_title
-    )
-    .encode_utf16()
-    .collect();
+    let msg: Vec<u16> = i18n::fmt_close_confirm(count, &active_title)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let res = MessageBoxW(
         bar_hwnd,
         PCWSTR(msg.as_ptr()),
-        w!("OfficeTab RS — Xác nhận đóng"),
+        i18n::tr().close_confirm_title,
         MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
     );
 

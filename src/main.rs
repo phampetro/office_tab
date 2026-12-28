@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod file_ops;
+mod i18n;
 mod manager;
 mod office;
 mod tab_bar;

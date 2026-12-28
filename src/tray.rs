@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW,
 };
 
-use crate::{manager, tab_bar};
+use crate::{i18n, manager, tab_bar};
 
 const TRAY_CLASS: PCWSTR = w!("OfficeTabRsTrayClass");
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -27,6 +27,7 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const TRAY_UID: u32 = 1;
 
 const CMD_TOGGLE_AUTOSTART: u32 = 2001;
+const CMD_TOGGLE_LANG: u32 = 2002;
 const CMD_EXIT: u32 = 2004;
 
 pub const SYNC_TIMER_ID: usize = 100;
@@ -206,16 +207,23 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         return;
     };
 
+    let s = i18n::tr();
     let auto_on = is_autostart_enabled();
     let auto_flags = MF_STRING | if auto_on { MF_CHECKED } else { MF_UNCHECKED };
     let _ = AppendMenuW(
         menu,
         auto_flags,
         CMD_TOGGLE_AUTOSTART as usize,
-        w!("Khởi động cùng Windows"),
+        s.tray_autostart,
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_TOGGLE_LANG as usize,
+        s.tray_switch_lang,
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Thoát"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, s.tray_exit);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -235,6 +243,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     match cmd.0 as u32 {
         CMD_TOGGLE_AUTOSTART => {
             set_autostart(!auto_on);
+        }
+        CMD_TOGGLE_LANG => {
+            i18n::toggle();
         }
         CMD_EXIT => {
             manager::restore_all_and_cleanup();
